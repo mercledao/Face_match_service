@@ -36,20 +36,17 @@ static const std::string RESULTS_DB_PATH = BASE_DIR + "/lmdb_results";
 static const size_t LMDB_MAPSIZE   = 80ULL * 1024ULL * 1024ULL * 1024ULL; // 80 GB
 static const char* META_COUNT_KEY = "META:COUNT";
 
-
-// =================== LMDB ERROR HANDLING ===================
+// =================== LMDB ERROR HANDLING (FIXED) ===================
 #define MDB_CHECK(call) \
     do { \
-        int rc = (call); \
-        if (rc != MDB_SUCCESS) { \
-            throw std::runtime_error(std::string(#call " failed: ") + mdb_strerror(rc)); \
+        int mdb_rc = (call); \
+        if (mdb_rc != MDB_SUCCESS) { \
+            throw std::runtime_error(std::string(#call " failed: ") + mdb_strerror(mdb_rc)); \
         } \
     } while (0)
 
-
 // =================== SHARED STRUCTS ===================
 struct KeyBundle { troy::PublicKey pk; troy::SecretKey sk; troy::GaloisKeys gk; troy::RelinKeys rk; };
-
 
 // =================== SFINAE WRAPPERS (Robust save/load) ===================
 template <class T, class = void> struct has_save_stream_ctx : std::false_type {};
@@ -67,6 +64,7 @@ static inline void obj_save(std::ostream& os, const Obj& o, const troy::HeContex
   else if constexpr (has_save_stream_only<Obj>::value) o.save(os);
   else { static_assert(sizeof(Obj)==0, "No compatible save(...) overload found."); }
 }
+
 template <class Obj>
 static inline void obj_load(std::istream& is, Obj& o, const troy::HeContextPointer& ctx) {
   if constexpr (has_load_stream_ctx<Obj>::value) o.load(is, ctx);
@@ -74,8 +72,7 @@ static inline void obj_load(std::istream& is, Obj& o, const troy::HeContextPoint
   else { static_assert(sizeof(Obj)==0, "No compatible load(...) overload found."); }
 }
 
-// =================== LMDB RESULT STORE ===================
-// =================== IMPROVED LMDB RESULT STORE ===================
+// =================== THREAD-SAFE LMDB RESULT STORE ===================
 class LMDBResultStore {
 public:
     explicit LMDBResultStore(const std::string& path) {
@@ -86,10 +83,10 @@ public:
         // Use MDB_NOTLS and MDB_NORDAHEAD for better thread safety and performance
         MDB_CHECK(mdb_env_open(env_, path.c_str(), MDB_NOSYNC | MDB_NOTLS | MDB_NORDAHEAD, 0664));
         
-        MDB_txn *txn;
-        MDB_CHECK(mdb_txn_begin(env_, NULL, 0, &txn));
-        MDB_CHECK(mdb_dbi_open(txn, "results_db", MDB_CREATE, &dbi_));
-        MDB_CHECK(mdb_txn_commit(txn));
+        MDB_txn *init_txn;
+        MDB_CHECK(mdb_txn_begin(env_, NULL, 0, &init_txn));
+        MDB_CHECK(mdb_dbi_open(init_txn, "results_db", MDB_CREATE, &dbi_));
+        MDB_CHECK(mdb_txn_commit(init_txn));
         std::cout << "[ResultStore] LMDB for results initialized at " << path << std::endl;
     }
 
@@ -101,11 +98,11 @@ public:
     }
 
     void store(const std::string& key, const std::string& value) {
-        std::lock_guard<std::mutex> lock(store_mutex_); // Add mutex for thread safety
+        std::lock_guard<std::mutex> lock(store_mutex_);
         
-        MDB_txn *txn = nullptr;
+        MDB_txn *store_txn = nullptr;
         try {
-            MDB_CHECK(mdb_txn_begin(env_, NULL, 0, &txn));
+            MDB_CHECK(mdb_txn_begin(env_, NULL, 0, &store_txn));
             
             MDB_val mdb_key, mdb_val;
             mdb_key.mv_size = key.size();
@@ -113,52 +110,52 @@ public:
             mdb_val.mv_size = value.size();
             mdb_val.mv_data = (void*)value.data();
 
-            MDB_CHECK(mdb_put(txn, dbi_, &mdb_key, &mdb_val, 0));
-            MDB_CHECK(mdb_txn_commit(txn));
-            txn = nullptr; // Mark as committed
+            MDB_CHECK(mdb_put(store_txn, dbi_, &mdb_key, &mdb_val, 0));
+            MDB_CHECK(mdb_txn_commit(store_txn));
+            store_txn = nullptr;
             
             std::cout << "[ResultStore] Successfully stored result for key: " << key << std::endl;
         } catch (const std::exception& e) {
-            if (txn) mdb_txn_abort(txn);
+            if (store_txn) mdb_txn_abort(store_txn);
             std::cerr << "[ResultStore] Failed to store key " << key << ": " << e.what() << std::endl;
             throw;
         }
     }
 
     std::optional<std::string> get(const std::string& key) {
-        std::lock_guard<std::mutex> lock(get_mutex_); // Add separate mutex for reads
+        std::lock_guard<std::mutex> lock(get_mutex_);
         
-        MDB_txn *txn = nullptr;
+        MDB_txn *get_txn = nullptr;
         try {
-            MDB_CHECK(mdb_txn_begin(env_, NULL, MDB_RDONLY, &txn));
+            MDB_CHECK(mdb_txn_begin(env_, NULL, MDB_RDONLY, &get_txn));
 
             MDB_val mdb_key, mdb_val;
             mdb_key.mv_size = key.size();
             mdb_key.mv_data = (void*)key.data();
 
-            int rc = mdb_get(txn, dbi_, &mdb_key, &mdb_val);
+            int get_rc = mdb_get(get_txn, dbi_, &mdb_key, &mdb_val);
             
-            if (rc == MDB_NOTFOUND) {
-                mdb_txn_abort(txn);
+            if (get_rc == MDB_NOTFOUND) {
+                mdb_txn_abort(get_txn);
                 std::cout << "[ResultStore] Key not found: " << key << std::endl;
                 return std::nullopt;
             }
             
-            if (rc != MDB_SUCCESS) {
-                mdb_txn_abort(txn);
+            if (get_rc != MDB_SUCCESS) {
+                mdb_txn_abort(get_txn);
                 std::cerr << "[ResultStore] LMDB get error for key " << key 
-                         << ": " << mdb_strerror(rc) << " (code: " << rc << ")" << std::endl;
-                throw std::runtime_error("LMDB get failed: " + std::string(mdb_strerror(rc)));
+                         << ": " << mdb_strerror(get_rc) << " (code: " << get_rc << ")" << std::endl;
+                throw std::runtime_error("LMDB get failed: " + std::string(mdb_strerror(get_rc)));
             }
 
             std::string value(static_cast<char*>(mdb_val.mv_data), mdb_val.mv_size);
-            mdb_txn_abort(txn); // Use abort for read-only transactions
+            mdb_txn_abort(get_txn);
             
             std::cout << "[ResultStore] Successfully retrieved result for key: " << key << std::endl;
             return value;
             
         } catch (const std::exception& e) {
-            if (txn) mdb_txn_abort(txn);
+            if (get_txn) mdb_txn_abort(get_txn);
             std::cerr << "[ResultStore] Exception in get() for key " << key << ": " << e.what() << std::endl;
             throw;
         }
@@ -167,43 +164,43 @@ public:
 private:
     MDB_env *env_{nullptr};
     MDB_dbi dbi_{0};
-    std::mutex store_mutex_; // Mutex for write operations
-    std::mutex get_mutex_;   // Mutex for read operations
+    std::mutex store_mutex_;
+    std::mutex get_mutex_;
 };
 
-
-
-// =================== LMDB CIPHERTEXT STORE ===================
+// =================== THREAD-SAFE LMDB CIPHERTEXT STORE ===================
 class LMDBCipherStore {
 public:
-  explicit LMDBCipherStore(const std::string& path){
+  explicit LMDBCipherStore(const std::string& path) {
     std::filesystem::create_directories(path);
     MDB_CHECK(mdb_env_create(&env_));
     MDB_CHECK(mdb_env_set_mapsize(env_, LMDB_MAPSIZE));
-    // ADDED MDB_NOTLS for thread safety
     MDB_CHECK(mdb_env_open(env_, path.c_str(), MDB_NOSYNC | MDB_NOMETASYNC | MDB_NOTLS, 0664));
     
-    MDB_txn* txn;
-    MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &txn));
-    MDB_CHECK(mdb_dbi_open(txn, nullptr, 0, &dbi_));
-    MDB_CHECK(mdb_txn_commit(txn));
+    MDB_txn* init_txn;
+    MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &init_txn));
+    MDB_CHECK(mdb_dbi_open(init_txn, nullptr, 0, &dbi_));
+    MDB_CHECK(mdb_txn_commit(init_txn));
   }
 
-  ~LMDBCipherStore(){ if(env_){ mdb_dbi_close(env_, dbi_); mdb_env_close(env_);} }
+  ~LMDBCipherStore() { 
+    if(env_) { 
+      mdb_dbi_close(env_, dbi_); 
+      mdb_env_close(env_);
+    } 
+  }
 
-  void for_each(
-        troy::HeContextPointer context, 
-        std::function<void(const std::string& key, troy::Ciphertext& value)> processor)
-  {
-      MDB_txn *txn;
+  void for_each(troy::HeContextPointer context, 
+                std::function<void(const std::string& key, troy::Ciphertext& value)> processor) {
+      MDB_txn *iter_txn;
       MDB_cursor *cursor;
       MDB_val mdb_key, mdb_val;
 
-      MDB_CHECK(mdb_txn_begin(env_, NULL, MDB_RDONLY, &txn));
-      MDB_CHECK(mdb_cursor_open(txn, dbi_, &cursor));
+      MDB_CHECK(mdb_txn_begin(env_, NULL, MDB_RDONLY, &iter_txn));
+      MDB_CHECK(mdb_cursor_open(iter_txn, dbi_, &cursor));
 
-      int rc;
-      while ((rc = mdb_cursor_get(cursor, &mdb_key, &mdb_val, MDB_NEXT)) == 0) {
+      int cursor_rc;
+      while ((cursor_rc = mdb_cursor_get(cursor, &mdb_key, &mdb_val, MDB_NEXT)) == 0) {
           std::string_view key_view(static_cast<char*>(mdb_key.mv_data), mdb_key.mv_size);
           if (key_view == META_COUNT_KEY) continue;
           
@@ -212,69 +209,86 @@ public:
           obj_load(ss, val, context);
           processor(std::string(key_view), val);
       }
-      if (rc != MDB_NOTFOUND) MDB_CHECK(rc);
+      if (cursor_rc != MDB_NOTFOUND) MDB_CHECK(cursor_rc);
 
       mdb_cursor_close(cursor);
-      mdb_txn_abort(txn);
+      mdb_txn_abort(iter_txn);
   }
 
-  void setCount(uint64_t count){
-    MDB_txn* txn; MDB_val key, data;
-    MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &txn));
-    key.mv_size = std::strlen(META_COUNT_KEY); key.mv_data = (void*)META_COUNT_KEY;
-    data.mv_size = sizeof(uint64_t); data.mv_data = (void*)&count;
-    MDB_CHECK(mdb_put(txn, dbi_, &key, &data, 0));
-    MDB_CHECK(mdb_txn_commit(txn));
+  void setCount(uint64_t count) {
+    MDB_txn* count_txn; 
+    MDB_val key, data;
+    MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &count_txn));
+    key.mv_size = std::strlen(META_COUNT_KEY); 
+    key.mv_data = (void*)META_COUNT_KEY;
+    data.mv_size = sizeof(uint64_t); 
+    data.mv_data = (void*)&count;
+    MDB_CHECK(mdb_put(count_txn, dbi_, &key, &data, 0));
+    MDB_CHECK(mdb_txn_commit(count_txn));
   }
 
-  uint64_t getCount(){
-    MDB_txn* txn; MDB_val key, data;
-    MDB_CHECK(mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn));
-    key.mv_size = std::strlen(META_COUNT_KEY); key.mv_data = (void*)META_COUNT_KEY;
-    int rc = mdb_get(txn, dbi_, &key, &data);
-    if(rc == MDB_NOTFOUND){ mdb_txn_abort(txn); return 0; }
-    MDB_CHECK(rc);
-    if(data.mv_size != sizeof(uint64_t)){ mdb_txn_abort(txn); throw std::runtime_error("META:COUNT size mismatch"); }
-    uint64_t c=0; std::memcpy(&c, data.mv_data, sizeof(uint64_t));
-    mdb_txn_abort(txn);
+  uint64_t getCount() {
+    MDB_txn* count_txn; 
+    MDB_val key, data;
+    MDB_CHECK(mdb_txn_begin(env_, nullptr, MDB_RDONLY, &count_txn));
+    key.mv_size = std::strlen(META_COUNT_KEY); 
+    key.mv_data = (void*)META_COUNT_KEY;
+    int count_rc = mdb_get(count_txn, dbi_, &key, &data);
+    if(count_rc == MDB_NOTFOUND) { 
+      mdb_txn_abort(count_txn); 
+      return 0; 
+    }
+    MDB_CHECK(count_rc);
+    if(data.mv_size != sizeof(uint64_t)) { 
+      mdb_txn_abort(count_txn); 
+      throw std::runtime_error("META:COUNT size mismatch"); 
+    }
+    uint64_t c = 0; 
+    std::memcpy(&c, data.mv_data, sizeof(uint64_t));
+    mdb_txn_abort(count_txn);
     return c;
   }
   
-  void storeCiphertext(const std::string& key_str, const troy::Ciphertext& ct, const troy::HeContextPointer& ctx){
+  void storeCiphertext(const std::string& key_str, const troy::Ciphertext& ct, const troy::HeContextPointer& ctx) {
     std::ostringstream oss(std::ios::binary);
     obj_save(oss, ct, ctx);
     const std::string blob = oss.str();
     
-    MDB_txn* txn; MDB_val key, data;
-    MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &txn));
-    key.mv_size = key_str.size(); key.mv_data = (void*)key_str.data();
-    data.mv_size = blob.size(); data.mv_data = (void*)blob.data();
-    MDB_CHECK(mdb_put(txn, dbi_, &key, &data, 0));
-    MDB_CHECK(mdb_txn_commit(txn));
+    MDB_txn* cipher_txn; 
+    MDB_val key, data;
+    MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &cipher_txn));
+    key.mv_size = key_str.size(); 
+    key.mv_data = (void*)key_str.data();
+    data.mv_size = blob.size(); 
+    data.mv_data = (void*)blob.data();
+    MDB_CHECK(mdb_put(cipher_txn, dbi_, &key, &data, 0));
+    MDB_CHECK(mdb_txn_commit(cipher_txn));
   }
   
   std::optional<troy::Ciphertext> get(const std::string& key_str, const troy::HeContextPointer& ctx) {
-      MDB_txn *txn; MDB_val key, data;
-      MDB_CHECK(mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn));
-      key.mv_size = key_str.size(); key.mv_data = (void*)key_str.data();
-      int rc = mdb_get(txn, dbi_, &key, &data);
+      MDB_txn *cipher_get_txn; 
+      MDB_val key, data;
+      MDB_CHECK(mdb_txn_begin(env_, nullptr, MDB_RDONLY, &cipher_get_txn));
+      key.mv_size = key_str.size(); 
+      key.mv_data = (void*)key_str.data();
+      int cipher_get_rc = mdb_get(cipher_get_txn, dbi_, &key, &data);
 
-      if (rc == MDB_NOTFOUND) {
-          mdb_txn_abort(txn);
+      if (cipher_get_rc == MDB_NOTFOUND) {
+          mdb_txn_abort(cipher_get_txn);
           return std::nullopt;
       }
-      MDB_CHECK(rc);
+      MDB_CHECK(cipher_get_rc);
 
       std::stringstream ss(std::string(static_cast<char*>(data.mv_data), data.mv_size));
       troy::Ciphertext ct;
       obj_load(ss, ct, ctx);
-      mdb_txn_abort(txn);
+      mdb_txn_abort(cipher_get_txn);
       return ct;
     }
   
   void storeCiphertextsBatch(const std::vector<std::pair<std::string, troy::Ciphertext>>& batch, const troy::HeContextPointer& ctx) {
-      MDB_txn* txn;
-      MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &txn));
+      MDB_txn* batch_txn;
+      MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &batch_txn));
       
       for (const auto& item : batch) {
           std::ostringstream oss(std::ios::binary);
@@ -282,26 +296,29 @@ public:
           const std::string blob = oss.str();
           
           MDB_val key, data;
-          key.mv_size = item.first.size(); key.mv_data = (void*)item.first.data();
-          data.mv_size = blob.size(); data.mv_data = (void*)blob.data();
-          MDB_CHECK(mdb_put(txn, dbi_, &key, &data, 0));
+          key.mv_size = item.first.size(); 
+          key.mv_data = (void*)item.first.data();
+          data.mv_size = blob.size(); 
+          data.mv_data = (void*)blob.data();
+          MDB_CHECK(mdb_put(batch_txn, dbi_, &key, &data, 0));
       }
-      MDB_CHECK(mdb_txn_commit(txn));
+      MDB_CHECK(mdb_txn_commit(batch_txn));
   }
   
 private:
-  MDB_env* env_{nullptr}; MDB_dbi dbi_{0};
+  MDB_env* env_{nullptr}; 
+  MDB_dbi dbi_{0};
 };
 
 // =================== CKKS UTILS ===================
-static inline void l2_normalize(std::vector<double>& v){
-    double s=0.0;
-    for(double x: v) s+=x*x;
-    s=std::sqrt(std::max(s,1e-30));
-    for(double& x: v) x/=s;
+static inline void l2_normalize(std::vector<double>& v) {
+    double s = 0.0;
+    for(double x: v) s += x*x;
+    s = std::sqrt(std::max(s, 1e-30));
+    for(double& x: v) x /= s;
 }
 
-static troy::HeContextPointer make_context(){
+static troy::HeContextPointer make_context() {
   troy::EncryptionParameters parms(troy::SchemeType::CKKS);
   size_t poly_degree = 8192;
   parms.set_poly_modulus_degree(poly_degree);
@@ -309,10 +326,10 @@ static troy::HeContextPointer make_context(){
   return troy::HeContext::create(parms, true, troy::SecurityLevel::Classical128);
 }
 
-static troy::Plaintext encode_vec_512(const troy::CKKSEncoder& encoder, const troy::HeContextPointer& ctx, const std::vector<double>& v){
+static troy::Plaintext encode_vec_512(const troy::CKKSEncoder& encoder, const troy::HeContextPointer& ctx, const std::vector<double>& v) {
   size_t slots = encoder.slot_count();
   std::vector<std::complex<double>> buf(slots, {0.0, 0.0});
-  for(size_t i=0;i<DIM;++i) buf[i] = std::complex<double>(v[i],0.0);
+  for(size_t i = 0; i < DIM; ++i) buf[i] = std::complex<double>(v[i], 0.0);
   troy::Plaintext pt;
   encoder.encode_complex64_simd(buf, ctx->first_parms_id(), SCALE, pt);
   return pt;

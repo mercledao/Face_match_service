@@ -90,7 +90,7 @@ def run_multiple_users_test():
         user_ids = []
         
         # Submit jobs for 3 different users
-        for i in range(3):
+        for i in range(4):
             user_id = f"test-user-{i+1}-{uuid.uuid4().hex[:8]}"
             user_ids.append(user_id)
             
@@ -111,7 +111,7 @@ def run_multiple_users_test():
         
         # Wait for all jobs to process
         print(f"\n[Multi-User Test] Waiting 25 seconds for all jobs to process...")
-        time.sleep(25)
+        time.sleep(20)
         
         # Fetch results for each user
         for user_id in user_ids:

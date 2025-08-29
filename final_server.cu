@@ -77,6 +77,9 @@ public:
         store_ = std::make_unique<LMDBCipherStore>(LMDB_DIR);
         result_store_ = std::make_unique<LMDBResultStore>(RESULTS_DB_PATH);
 
+        // Check database contents
+        uint64_t db_count = store_->getCount();
+        std::cout << "[Processor] Database contains " << db_count << " existing vectors" << std::endl;
         std::cout << "[Processor] Initialization complete." << std::endl;
     }
 
@@ -93,7 +96,6 @@ public:
         std::cout << "[Processor] Shutdown complete." << std::endl;
     }
     
-    // CHANGED: Now takes user_id instead of job_id
     std::optional<std::string> get_result(const std::string& user_id) {
         return result_store_->get(user_id);
     }
@@ -134,7 +136,6 @@ private:
                 proc_ofs.close();
                 json result = process_job(job_to_process);
                 
-                // CHANGED: Store using user_id instead of job_id
                 const std::string user_id = result["user_id"].get<std::string>();
                 result_store_->store(user_id, result.dump(4));
                 
@@ -148,90 +149,180 @@ private:
     json process_job(const json& job_data) {
         const std::string job_id = job_data.at("job_id").get<std::string>();
         
-        // CHANGED: Extract user_id from first query (assuming all queries belong to same user)
-        std::string user_id;
-        if (!job_data.at("queries").empty()) {
-            user_id = job_data.at("queries")[0].at("id").get<std::string>();
-        } else {
-            throw std::runtime_error("No queries found in job data");
-        }
-        
-        std::map<std::string, json> final_results;
-        std::vector<std::pair<std::string, troy::Ciphertext>> new_queries_to_store;
-        std::map<std::string, troy::Ciphertext> query_cts_map;
-
-        for (const auto& query_json : job_data.at("queries")) {
-            std::string query_id = query_json.at("id").get<std::string>();
-
-            // --- START OF FIX ---
-            // 1. Explicitly declare the vector as std::vector<double>.
-            std::vector<double> q_vec;
-            // 2. Get the raw json array of numbers.
-            const auto& vec_json = query_json.at("vector");
-            // 3. Manually copy floats to doubles. This prevents type errors.
-            q_vec.assign(vec_json.begin(), vec_json.end());
+        try {
+            std::cout << "[DEBUG] Starting process_job for: " << job_id << std::endl;
             
-            // 4. Normalize the vector of doubles.
-            l2_normalize(q_vec);
-            // --- END OF FIX ---
-
-            troy::Plaintext q_pt = encode_vec_512(*encoder_, context_, q_vec);
-            query_cts_map[query_id] = encryptor_->encrypt_asymmetric_new(q_pt);
-            final_results[query_id] = {{"id", query_id}, {"max_cosine_similarity", -2.0}, {"is_returning", false}};
-        }
-        
-        std::vector<std::string> slow_path_ids;
-        for (const auto& query_json : job_data.at("queries")) {
-            std::string query_id = query_json.at("id").get<std::string>();
-            if (auto stored_ct_opt = store_->get(query_id, context_)) {
-                final_results[query_id]["is_returning"] = true;
-                troy::Ciphertext& stored_ct = *stored_ct_opt;
-                troy::Ciphertext q_work = query_cts_map[query_id];
-                if (stored_ct.parms_id() != q_work.parms_id()) evaluator_->mod_switch_to_inplace(q_work, stored_ct.parms_id());
-                troy::Ciphertext prod = evaluator_->multiply_new(stored_ct, q_work);
-                prod = evaluator_->relinearize_new(prod, rk_);
-                prod = evaluator_->rescale_to_next_new(prod);
-                troy::Ciphertext sum_ct = sum_slots_pow2(*evaluator_, gk_, prod);
-                troy::Plaintext score_pt = decryptor_->decrypt_new(sum_ct);
-                auto decoded_vector = encoder_->decode_complex64_simd_new(score_pt);
-                final_results[query_id]["max_cosine_similarity"] = decoded_vector[0].real();
-            } else {
-                slow_path_ids.push_back(query_id);
-                new_queries_to_store.emplace_back(query_id, query_cts_map[query_id]);
+            if (!job_data.contains("queries") || !job_data["queries"].is_array()) {
+                throw std::runtime_error("Invalid job data: missing or invalid queries array");
             }
-        }
-        if (!slow_path_ids.empty()) {
-            store_->for_each(context_, [&](const std::string& db_key, troy::Ciphertext& db_encrypted) {
-                for (const auto& query_id : slow_path_ids) {
+            
+            std::string user_id;
+            if (!job_data.at("queries").empty()) {
+                user_id = job_data.at("queries")[0].at("id").get<std::string>();
+                std::cout << "[DEBUG] Extracted user_id: " << user_id << std::endl;
+            } else {
+                throw std::runtime_error("No queries found in job data");
+            }
+            
+            std::map<std::string, json> final_results;
+            std::vector<std::pair<std::string, troy::Ciphertext>> new_queries_to_store;
+            std::map<std::string, troy::Ciphertext> query_cts_map;
+            
+            std::cout << "[DEBUG] Processing " << job_data.at("queries").size() << " queries" << std::endl;
+
+            // Process each query
+            for (size_t i = 0; i < job_data.at("queries").size(); ++i) {
+                const auto& query_json = job_data.at("queries")[i];
+                std::string query_id = query_json.at("id").get<std::string>();
+                std::cout << "[DEBUG] Processing query " << (i+1) << "/" << job_data.at("queries").size() << ": " << query_id << std::endl;
+
+                if (!query_json.contains("vector") || !query_json["vector"].is_array()) {
+                    throw std::runtime_error("Invalid query: missing or invalid vector");
+                }
+
+                std::vector<double> q_vec;
+                const auto& vec_json = query_json.at("vector");
+                
+                if (vec_json.size() != DIM) {
+                    throw std::runtime_error("Vector dimension mismatch: expected " + 
+                                           std::to_string(DIM) + ", got " + std::to_string(vec_json.size()));
+                }
+                
+                q_vec.assign(vec_json.begin(), vec_json.end());
+                l2_normalize(q_vec);
+                
+                troy::Plaintext q_pt = encode_vec_512(*encoder_, context_, q_vec);
+                query_cts_map[query_id] = encryptor_->encrypt_asymmetric_new(q_pt);
+                final_results[query_id] = {{"id", query_id}, {"max_cosine_similarity", -2.0}, {"is_returning", false}};
+                
+                std::cout << "[DEBUG] Query " << query_id << " processed successfully" << std::endl;
+            }
+            
+            std::cout << "[DEBUG] All queries processed. Starting database lookups..." << std::endl;
+            
+            // Database lookup phase
+            std::vector<std::string> slow_path_ids;
+            for (const auto& query_json : job_data.at("queries")) {
+                std::string query_id = query_json.at("id").get<std::string>();
+                std::cout << "[DEBUG] Checking database for existing ciphertext: " << query_id << std::endl;
+                
+                if (auto stored_ct_opt = store_->get(query_id, context_)) {
+                    std::cout << "[DEBUG] Found existing ciphertext for " << query_id << std::endl;
+                    final_results[query_id]["is_returning"] = true;
+                    
+                    troy::Ciphertext& stored_ct = *stored_ct_opt;
                     troy::Ciphertext q_work = query_cts_map[query_id];
-                    if (db_encrypted.parms_id() != q_work.parms_id()) evaluator_->mod_switch_to_inplace(q_work, db_encrypted.parms_id());
-                    troy::Ciphertext prod = evaluator_->multiply_new(db_encrypted, q_work);
+                    
+                    if (stored_ct.parms_id() != q_work.parms_id()) {
+                        evaluator_->mod_switch_to_inplace(q_work, stored_ct.parms_id());
+                    }
+                    
+                    troy::Ciphertext prod = evaluator_->multiply_new(stored_ct, q_work);
                     prod = evaluator_->relinearize_new(prod, rk_);
                     prod = evaluator_->rescale_to_next_new(prod);
                     troy::Ciphertext sum_ct = sum_slots_pow2(*evaluator_, gk_, prod);
                     troy::Plaintext score_pt = decryptor_->decrypt_new(sum_ct);
                     auto decoded_vector = encoder_->decode_complex64_simd_new(score_pt);
-                    double score = decoded_vector[0].real();
-                    if (score > final_results[query_id]["max_cosine_similarity"].get<double>()) {
-                        final_results[query_id]["max_cosine_similarity"] = score;
+                    final_results[query_id]["max_cosine_similarity"] = decoded_vector[0].real();
+                    
+                    std::cout << "[DEBUG] Computed similarity for existing user: " << query_id << std::endl;
+                } else {
+                    std::cout << "[DEBUG] No existing ciphertext found for " << query_id << std::endl;
+                    slow_path_ids.push_back(query_id);
+                    new_queries_to_store.emplace_back(query_id, query_cts_map[query_id]);
+                }
+            }
+            
+            // **THIS WAS THE MISSING PART!** - Compare new users against existing database
+            if (!slow_path_ids.empty()) {
+                std::cout << "[DEBUG] Starting database comparison for " << slow_path_ids.size() << " new users" << std::endl;
+                
+                uint64_t db_count = store_->getCount();
+                std::cout << "[DEBUG] Database contains " << db_count << " existing ciphertexts" << std::endl;
+                
+                if (db_count > 0) {
+                    std::atomic<size_t> comparison_count{0};
+                    
+                    store_->for_each(context_, [&](const std::string& db_key, troy::Ciphertext& db_encrypted) {
+                        comparison_count++;
+                        std::cout << "[DEBUG] Comparing against stored vector: " << db_key 
+                                  << " (" << comparison_count << "/" << db_count << ")" << std::endl;
+                        
+                        for (const auto& query_id : slow_path_ids) {
+                            try {
+                                troy::Ciphertext q_work = query_cts_map[query_id];
+                                
+                                // Ensure parameter compatibility
+                                if (db_encrypted.parms_id() != q_work.parms_id()) {
+                                    evaluator_->mod_switch_to_inplace(q_work, db_encrypted.parms_id());
+                                }
+                                
+                                // Compute encrypted dot product
+                                troy::Ciphertext prod = evaluator_->multiply_new(db_encrypted, q_work);
+                                prod = evaluator_->relinearize_new(prod, rk_);
+                                prod = evaluator_->rescale_to_next_new(prod);
+                                
+                                // Sum all slots to get final similarity
+                                troy::Ciphertext sum_ct = sum_slots_pow2(*evaluator_, gk_, prod);
+                                troy::Plaintext score_pt = decryptor_->decrypt_new(sum_ct);
+                                auto decoded_vector = encoder_->decode_complex64_simd_new(score_pt);
+                                double score = decoded_vector[0].real();
+                                
+                                std::cout << "[DEBUG] Similarity between " << query_id 
+                                          << " and " << db_key << ": " << score << std::endl;
+                                
+                                // Update maximum similarity
+                                if (score > final_results[query_id]["max_cosine_similarity"].get<double>()) {
+                                    final_results[query_id]["max_cosine_similarity"] = score;
+                                    std::cout << "[DEBUG] NEW MAX similarity for " << query_id 
+                                              << ": " << score << std::endl;
+                                }
+                                
+                            } catch (const std::exception& e) {
+                                std::cerr << "[ERROR] Similarity computation failed for " << query_id 
+                                          << " vs " << db_key << ": " << e.what() << std::endl;
+                            }
+                        }
+                    });
+                    
+                    std::cout << "[DEBUG] Completed " << comparison_count 
+                              << " database comparisons for new users" << std::endl;
+                } else {
+                    std::cout << "[DEBUG] Database is empty - setting default similarity 0.0" << std::endl;
+                    for (const auto& query_id : slow_path_ids) {
+                        final_results[query_id]["max_cosine_similarity"] = 0.0;
                     }
                 }
-            });
+            }
+            
+            // Store new ciphertexts
+            if (!new_queries_to_store.empty()) {
+                std::cout << "[DEBUG] Storing " << new_queries_to_store.size() << " new ciphertexts" << std::endl;
+                store_->storeCiphertextsBatch(new_queries_to_store, context_);
+                
+                uint64_t new_count = store_->getCount() + new_queries_to_store.size();
+                store_->setCount(new_count);
+                std::cout << "[DEBUG] Updated database count to: " << new_count << std::endl;
+            }
+            
+            // Build result JSON
+            json result_json;
+            result_json["job_id"] = job_id;
+            result_json["user_id"] = user_id;
+            result_json["status"] = "completed";
+            result_json["completed_at"] = get_timestamp();
+            result_json["results"] = json::array();
+            for (const auto& pair : final_results) {
+                result_json["results"].push_back(pair.second);
+            }
+            
+            std::cout << "[DEBUG] Result JSON built successfully for " << job_id << std::endl;
+            return result_json;
+            
+        } catch (const std::exception& e) {
+            std::cerr << "[FATAL] Error in process_job for " << job_id << ": " << e.what() << std::endl;
+            throw;
         }
-        if (!new_queries_to_store.empty()) {
-            store_->storeCiphertextsBatch(new_queries_to_store, context_);
-        }
-
-        json result_json;
-        result_json["job_id"] = job_id;
-        result_json["user_id"] = user_id;  // CHANGED: Added user_id to result
-        result_json["status"] = "completed";
-        result_json["completed_at"] = get_timestamp();
-        result_json["results"] = json::array();
-        for (const auto& pair : final_results) {
-            result_json["results"].push_back(pair.second);
-        }
-        return result_json;
     }
 
     troy::HeContextPointer context_;
@@ -275,7 +366,6 @@ private:
         
         std::string job_id = generate_job_id();
         
-        // CHANGED: Extract user_id from first query for logging
         std::string user_id = "unknown";
         if (request->queries_size() > 0) {
             user_id = request->queries(0).id();
@@ -300,7 +390,6 @@ private:
             std::ofstream ofs(REQUESTS_FILE);
             ofs << std::setw(4) << requests << std::endl;
             
-            // CHANGED: Return user_id instead of job_id to client
             response->set_job_id(user_id);  
             response->set_message("Request queued successfully.");
             std::cout << "[" << job_id << "] Queued successfully for user: " << user_id 
@@ -313,17 +402,16 @@ private:
         }
     }
 
-    // CHANGED: GetResult now expects user_id instead of job_id
     grpc::Status GetResult(grpc::ServerContext* context, const facematch::ResultRequest* request,
                            facematch::JobResultResponse* response) override {
 
-        const std::string& user_id = request->job_id();  // This is actually user_id now
+        const std::string& user_id = request->job_id();
         std::cout << "[Server] Received GetResult request for User ID: " << user_id << std::endl;
 
-        response->set_job_id(user_id);  // Set the user_id in response
+        response->set_job_id(user_id);
         
         try {
-            auto result_json_str = processor_.get_result(user_id);  // Look up by user_id
+            auto result_json_str = processor_.get_result(user_id);
 
             if (result_json_str.has_value()) {
                 std::cout << "[Server] Found result for user: " << user_id << std::endl;
