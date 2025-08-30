@@ -1,6 +1,7 @@
 import grpc
 import uuid
 import random
+import time
 
 # Import the generated classes
 import facematch_pb2
@@ -9,8 +10,7 @@ import facematch_pb2_grpc
 # --- Configuration ---
 SERVER_ADDRESS = 'localhost:50051'
 VECTOR_DIM = 512
-# By using a fixed seed, the "random" vector will be the same every time.
-DETERMINISTIC_SEED = 4123
+DETERMINISTIC_SEED = 993
 
 def generate_deterministic_vector():
     """
@@ -21,49 +21,106 @@ def generate_deterministic_vector():
 
 def run_deterministic_test():
     """
-    Connects to the gRPC server, sends a single repeatable vector,
-    and confirms that the job has been successfully queued.
+    Complete async workflow test:
+    1. Sends deterministic vector to server
+    2. Waits for processing
+    3. Fetches and displays the final result
     """
     print(f"Connecting to server at {SERVER_ADDRESS}...")
     
     with grpc.insecure_channel(SERVER_ADDRESS) as channel:
         stub = facematch_pb2_grpc.FaceMatchStub(channel)
         
-        # 1. Generate a new, unique ID for this specific run
-        query_id = f"deterministic-test-{uuid.uuid4()}"
-        print(f"This run's unique ID: {query_id}")
+        # 1. Use consistent user ID for deterministic testing
+        user_id = f"deterministic-user-{DETERMINISTIC_SEED}"
+        print(f"Testing with user ID: {user_id}")
 
-        # 2. Create the query using the deterministic vector
+        # 2. Create the query using deterministic vector
         the_vector = generate_deterministic_vector()
         query_list = [
             facematch_pb2.Query(
-                id=query_id, 
+                id=user_id, 
                 vector=the_vector
             )
         ]
 
-        # 3. Assemble and send the request
+        # 3. Send the request
         request = facematch_pb2.BatchRequest(queries=query_list)
-        print("Sending the deterministic 512d vector to the server...")
+        print("Sending deterministic 512d vector to server...")
         
         try:
-            # The server's response is now immediate, but a short timeout is good practice.
+            # Send request and get immediate response
             response = stub.Search(request, timeout=10)
             
-            # 4. Process the immediate EnqueueResponse from the server.
-            # We no longer get the final calculation result here.
             print("\n--- SERVER RESPONSE ---")
-            print("✅ Request successfully queued by the server.")
-            print(f"   Server Message: '{response.message}'")
-            print(f"   Assigned Job ID: {response.job_id}")
+            print("✅ Request successfully queued by server")
+            print(f"   Message: '{response.message}'")
+            print(f"   User ID: {response.job_id}")
             print("-----------------------")
-            print("\nNOTE: This script only confirms that the job was queued.")
-            print("To verify the actual pass/fail result, you must now manually inspect")
-            print(f"the JSON file '{response.job_id}.json' in the 'results_store' directory on the server.")
-        
+            
+            # 4. Wait for server processing
+            print("\n⏳ Waiting for server to process the request...")
+            time.sleep(15)  # Adjust based on your server's processing time
+            
+            # 5. Fetch the result
+            print("📥 Fetching result from server...")
+            result_request = facematch_pb2.ResultRequest(job_id=user_id)
+            result_response = stub.GetResult(result_request)
+            
+            # 6. Display results
+            if result_response.status == facematch_pb2.JobResultResponse.COMPLETED:
+                print("\n🎯 --- FACE MATCHING RESULT ---")
+                for res in result_response.results:
+                    print(f"User ID: {res.id}")
+                    print(f"Is Returning User: {res.is_returning}")
+                    print(f"Max Cosine Similarity: {res.max_cosine_similarity:.6f}")
+                    
+                    # Analysis
+                    if res.is_returning:
+                        if abs(res.max_cosine_similarity - 1.0) < 0.01:
+                            print("✅ Perfect match - same user returning!")
+                        else:
+                            print("✅ Returning user detected")
+                    else:
+                        print(f"🆕 New user - best match similarity: {res.max_cosine_similarity:.6f}")
+                        
+                print("-------------------------------")
+                
+            elif result_response.status == facematch_pb2.JobResultResponse.NOT_FOUND:
+                print("⏱️ Result not ready yet. Try running again or increase wait time.")
+                
+            else:
+                print(f"❓ Unexpected status: {result_response.status}")
+
         except grpc.RpcError as e:
             print(f"❌ RPC failed with code '{e.code()}': {e.details()}")
             print("Please ensure the C++ server is running and accessible.")
 
+def run_multiple_tests():
+    """
+    Run the same test multiple times to verify deterministic behavior
+    """
+    print("🔄 Running multiple deterministic tests...")
+    
+    for i in range(3):
+        print(f"\n{'='*50}")
+        print(f"TEST RUN #{i+1}")
+        print(f"{'='*50}")
+        run_deterministic_test()
+        
+        if i < 2:  # Don't wait after the last test
+            print("\n⏸️ Waiting 10 seconds before next test...")
+            time.sleep(10)
+
 if __name__ == '__main__':
-    run_deterministic_test()
+    print("🧪 DETERMINISTIC FACE MATCHING CLIENT")
+    print("="*50)
+    
+    choice = input("Choose test mode:\n1. Single test\n2. Multiple tests (3 runs)\nEnter (1 or 2): ").strip()
+    
+    if choice == '2':
+        run_multiple_tests()
+    else:
+        run_deterministic_test()
+    
+    print("\n🏁 Testing completed!")

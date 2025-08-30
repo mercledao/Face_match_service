@@ -245,8 +245,7 @@ private:
                     
                     store_->for_each(context_, [&](const std::string& db_key, troy::Ciphertext& db_encrypted) {
                         comparison_count++;
-                        std::cout << "[DEBUG] Comparing against stored vector: " << db_key 
-                                  << " (" << comparison_count << "/" << db_count << ")" << std::endl;
+                        
                         
                         for (const auto& query_id : slow_path_ids) {
                             try {
@@ -268,14 +267,12 @@ private:
                                 auto decoded_vector = encoder_->decode_complex64_simd_new(score_pt);
                                 double score = decoded_vector[0].real();
                                 
-                                std::cout << "[DEBUG] Similarity between " << query_id 
-                                          << " and " << db_key << ": " << score << std::endl;
+                                
                                 
                                 // Update maximum similarity
                                 if (score > final_results[query_id]["max_cosine_similarity"].get<double>()) {
                                     final_results[query_id]["max_cosine_similarity"] = score;
-                                    std::cout << "[DEBUG] NEW MAX similarity for " << query_id 
-                                              << ": " << score << std::endl;
+                                    
                                 }
                                 
                             } catch (const std::exception& e) {
