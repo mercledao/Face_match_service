@@ -10,7 +10,7 @@ import facematch_pb2_grpc
 # --- Configuration ---
 SERVER_ADDRESS = 'localhost:50051'
 VECTOR_DIM = 512
-DETERMINISTIC_SEED = 993
+DETERMINISTIC_SEED = 963
 
 def generate_deterministic_vector():
     """

@@ -53,7 +53,7 @@ def run_full_workflow_test():
             
         # --- Step 2: Wait for processing ---
         print(f"\n[Phase 2] Waiting for the server to process the job for User ID: {user_id}...")
-        time.sleep(20)  # Wait for processing
+        time.sleep(200)  # Wait for processing
         
         # --- Step 3: Fetch the result using user_id ---
         print(f"\n[Phase 3] Fetching result for User ID: {user_id}...")
@@ -90,7 +90,7 @@ def run_multiple_users_test():
         user_ids = []
         
         # Submit jobs for 3 different users
-        for i in range(4):
+        for i in range(50):
             user_id = f"test-user-{i+1}-{uuid.uuid4().hex[:8]}"
             user_ids.append(user_id)
             
@@ -111,7 +111,7 @@ def run_multiple_users_test():
         
         # Wait for all jobs to process
         print(f"\n[Multi-User Test] Waiting 25 seconds for all jobs to process...")
-        time.sleep(20)
+        time.sleep(200)
         
         # Fetch results for each user
         for user_id in user_ids:

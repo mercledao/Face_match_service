@@ -35,6 +35,42 @@ std::string get_timestamp() {
     return ss.str();
 }
 
+std::string validate_request(const facematch::BatchRequest* request) {
+    if (request->queries_size() == 0) {
+        return "No queries provided";
+    }
+    
+    if (request->queries_size() > 10) {  // Reasonable limit
+        return "Too many queries (max 10 allowed)";
+    }
+    
+    for (const auto& query : request->queries()) {
+        // Validate user ID
+        if (query.id().empty()) {
+            return "Query ID cannot be empty";
+        }
+        
+        if (query.id().length() > 100) {
+            return "Query ID too long (max 100 characters)";
+        }
+        
+        // Validate vector dimensions
+        if (query.vector_size() != DIM) {
+            return "Invalid vector dimensions: expected " + std::to_string(DIM) + 
+                   ", got " + std::to_string(query.vector_size());
+        }
+        
+        // Validate vector values
+        for (float val : query.vector()) {
+            if (!std::isfinite(val)) {
+                return "Invalid vector values: contains NaN or infinity";
+            }
+        }
+    }
+    
+    return "";  // Empty string means validation passed
+}
+
 std::string generate_job_id() {
     static const char alphanum[] = "0123456789abcdefghijklmnopqrstuvwxyz";
     std::string tmp_s;
@@ -371,6 +407,14 @@ private:
         std::cout << "[" << job_id << "] Received new request from user: " << user_id << ". Queuing..." << std::endl;
 
         try {
+            std::string validation_error = validate_request(request);
+            if (!validation_error.empty()) {
+                // Return error message WITHOUT crashing server
+                response->set_job_id("");
+                response->set_message("❌ " + validation_error);
+                std::cout << "[Server] Rejected invalid request: " << validation_error << std::endl;
+                return grpc::Status::OK;  // Return OK status with error message
+            }
             std::lock_guard<std::mutex> lock(requests_queue_mutex_);
             json requests = read_json_array_file(REQUESTS_FILE);
             json new_job_json;
