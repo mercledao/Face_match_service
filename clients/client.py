@@ -53,7 +53,7 @@ def run_full_workflow_test():
             
         # --- Step 2: Wait for processing ---
         print(f"\n[Phase 2] Waiting for the server to process the job for User ID: {user_id}...")
-        time.sleep(200)  # Wait for processing
+        time.sleep(10)  # Wait for processing
         
         # --- Step 3: Fetch the result using user_id ---
         print(f"\n[Phase 3] Fetching result for User ID: {user_id}...")

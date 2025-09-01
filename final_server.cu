@@ -2,7 +2,7 @@
 #include "facematch.grpc.pb.h"
 #include "common.h" 
 
-#include <iomanip>
+ #include <iomanip>
 #include <thread>
 #include <mutex>
 #include <vector>
@@ -40,8 +40,8 @@ std::string validate_request(const facematch::BatchRequest* request) {
         return "No queries provided";
     }
     
-    if (request->queries_size() > 10) {  // Reasonable limit
-        return "Too many queries (max 10 allowed)";
+    if (request->queries_size() > 100) {  // Reasonable limit
+        return "Too many queries (max 100 allowed)";
     }
     
     for (const auto& query : request->queries()) {
