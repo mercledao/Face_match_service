@@ -43,6 +43,11 @@ message(STATUS "Found Protobuf: ${PROTOBUF_LIBRARIES}")
 pkg_check_modules(GRPC REQUIRED grpc++)
 message(STATUS "Found gRPC: ${GRPC_LIBRARIES}")
 
+# ---- 5. MongoDB C++ driver ----
+find_package(mongocxx REQUIRED)
+find_package(bsoncxx REQUIRED)
+message(STATUS "Found MongoDB C++ driver")
+
 # =================== PROTOBUF CODE GENERATION ===================
 find_package(Protobuf REQUIRED)
 
@@ -98,6 +103,8 @@ target_link_libraries(final_server PRIVATE
     ${LMDB_LIBRARIES}
     ${GRPC_LIBRARIES} ${PROTOBUF_LIBRARIES}
     nlohmann_json::nlohmann_json
+    mongo::mongocxx_shared
+    mongo::bsoncxx_shared
 )
 
 # ---- Service 4: Result Decryption Server ----
