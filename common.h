@@ -305,6 +305,79 @@ public:
       MDB_CHECK(mdb_txn_commit(batch_txn));
   }
   
+  // Delete a single ciphertext by key
+  bool deleteCiphertext(const std::string& key_str) {
+      MDB_txn* del_txn; 
+      MDB_val key;
+      
+      try {
+          MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &del_txn));
+          key.mv_size = key_str.size(); 
+          key.mv_data = (void*)key_str.data();
+          
+          int del_rc = mdb_del(del_txn, dbi_, &key, nullptr);
+          
+          if (del_rc == MDB_NOTFOUND) {
+              mdb_txn_abort(del_txn);
+              return false;  // Key not found
+          }
+          
+          MDB_CHECK(del_rc);
+          MDB_CHECK(mdb_txn_commit(del_txn));
+          return true;  // Successfully deleted
+          
+      } catch (const std::exception& e) {
+          if (del_txn) mdb_txn_abort(del_txn);
+          std::cerr << "[LMDBCipherStore] Failed to delete key " << key_str << ": " << e.what() << std::endl;
+          throw;
+      }
+  }
+  
+  // Delete multiple ciphertexts by keys (batch operation)
+  std::pair<int, int> deleteCiphertextsBatch(const std::vector<std::string>& keys_to_delete) {
+      if (keys_to_delete.empty()) {
+          return {0, 0};
+      }
+      
+      MDB_txn* batch_del_txn;
+      int deleted_count = 0;
+      int failed_count = 0;
+      
+      try {
+          MDB_CHECK(mdb_txn_begin(env_, nullptr, 0, &batch_del_txn));
+          
+          for (const auto& key_str : keys_to_delete) {
+              MDB_val key;
+              key.mv_size = key_str.size();
+              key.mv_data = (void*)key_str.data();
+              
+              int del_rc = mdb_del(batch_del_txn, dbi_, &key, nullptr);
+              
+              if (del_rc == MDB_SUCCESS) {
+                  deleted_count++;
+              } else if (del_rc == MDB_NOTFOUND) {
+                  failed_count++;
+                  std::cout << "[LMDBCipherStore] Key not found: " << key_str << std::endl;
+              } else {
+                  failed_count++;
+                  std::cerr << "[LMDBCipherStore] Delete error for key " << key_str 
+                            << ": " << mdb_strerror(del_rc) << std::endl;
+              }
+          }
+          
+          MDB_CHECK(mdb_txn_commit(batch_del_txn));
+          std::cout << "[LMDBCipherStore] Batch delete completed: " << deleted_count 
+                    << " deleted, " << failed_count << " failed" << std::endl;
+          
+          return {deleted_count, failed_count};
+          
+      } catch (const std::exception& e) {
+          if (batch_del_txn) mdb_txn_abort(batch_del_txn);
+          std::cerr << "[LMDBCipherStore] Batch delete transaction failed: " << e.what() << std::endl;
+          throw;
+      }
+  }
+  
 private:
   MDB_env* env_{nullptr}; 
   MDB_dbi dbi_{0};

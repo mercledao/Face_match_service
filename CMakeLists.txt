@@ -95,7 +95,7 @@ target_link_libraries(ingestion_service PRIVATE ${TROY_LIB} ${LMDB_LIBRARIES})
 #     ${GRPC_LIBRARIES} ${PROTOBUF_LIBRARIES}
 # )
 
-add_executable(final_server final_server.cu ${PROTO_GENERATED_SOURCES})
+add_executable(final_server final_server.cu mongodb_operations.cpp ${PROTO_GENERATED_SOURCES})
 set_property(TARGET final_server PROPERTY CUDA_ARCHITECTURES native)
 target_include_directories(final_server PRIVATE ${GRPC_INCLUDE_DIRS} ${PROTOBUF_INCLUDE_DIRS})
 target_link_libraries(final_server PRIVATE
@@ -116,10 +116,14 @@ target_link_libraries(final_server PRIVATE
 #     ${GRPC_LIBRARIES} ${PROTOBUF_LIBRARIES}
 # )
 
+# ---- Service 5: LMDB Database Cleaning Tool ----
+add_executable(clean_db clean_db.cu)
+target_link_libraries(clean_db PRIVATE ${TROY_LIB} ${LMDB_LIBRARIES})
+
 # ---- Set RPATH for all targets needing Troy ----
-# foreach(TARGET_NAME key_service ingestion_service search_server decryption_server)
-#     set_target_properties(${TARGET_NAME} PROPERTIES
-#         BUILD_RPATH "${TROY_LIBDIR}"
-#         INSTALL_RPATH "${TROY_LIBDIR}"
-#     )
-# endforeach()
+foreach(TARGET_NAME key_service ingestion_service final_server clean_db)
+    set_target_properties(${TARGET_NAME} PROPERTIES
+        BUILD_RPATH "${TROY_LIBDIR}"
+        INSTALL_RPATH "${TROY_LIBDIR}"
+    )
+endforeach()
