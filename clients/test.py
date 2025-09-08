@@ -52,7 +52,7 @@ def test_1_basic_persistence():
     # First Run: Send the vector. The result should be 'No'.
     print("Step 1: Sending a new deterministic vector...")
     id_1 = f"deterministic-{uuid.uuid4()}"
-    query_1 = [facematch_pb2.Query(id=id_1, vector=vector)]
+    query_1 = [facematch_pb2.Query(id=id_1, vector=vector, platform_id="test_platform_1")]
     response_1 = send_single_batch_request(query_1)
     
     if not response_1 or not response_1.results:
@@ -70,7 +70,7 @@ def test_1_basic_persistence():
     # Second Run: Send the exact same vector. The result MUST be 'Yes'.
     print("Step 2: Sending the same vector again...")
     id_2 = f"deterministic-{uuid.uuid4()}"
-    query_2 = [facematch_pb2.Query(id=id_2, vector=vector)]
+    query_2 = [facematch_pb2.Query(id=id_2, vector=vector, platform_id="test_platform_2")]
     response_2 = send_single_batch_request(query_2)
 
     if response_2 and response_2.results and response_2.results[0].thresold_passed:
@@ -91,7 +91,7 @@ def test_2_parallel_load():
     success_count = 0
     with ThreadPoolExecutor(max_workers=10) as executor:
         for i in range(10):
-            batch = [facematch_pb2.Query(id=str(uuid.uuid4()), vector=generate_random_vector()) for _ in range(2)]
+            batch = [facematch_pb2.Query(id=str(uuid.uuid4()), vector=generate_random_vector(), platform_id="batch_test_platform") for _ in range(2)]
             tasks.append(executor.submit(send_single_batch_request, batch))
         
         for future in as_completed(tasks):

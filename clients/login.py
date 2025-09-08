@@ -26,7 +26,7 @@ def send_request(query_id, vector, timeout=10):
     try:
         with grpc.insecure_channel(SERVER_ADDRESS) as channel:
             stub = facematch_pb2_grpc.FaceMatchStub(channel)
-            query = facematch_pb2.Query(id=query_id, vector=vector)
+            query = facematch_pb2.Query(id=query_id, vector=vector, platform_id="login_platform")
             request = facematch_pb2.BatchRequest(queries=[query])
             
             # The response is now an EnqueueResponse

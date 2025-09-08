@@ -48,7 +48,7 @@ def run_parallel_test():
     probe_vector = generate_random_vector()
     
     print(f"Sending initial probe vector with ID: {probe_id}")
-    initial_query = [facematch_pb2.Query(id=probe_id, vector=probe_vector)]
+    initial_query = [facematch_pb2.Query(id=probe_id, vector=probe_vector, platform_id="ckks_test_platform")]
     
     response = send_single_batch_request(initial_query)
     if not response:
@@ -64,13 +64,13 @@ def run_parallel_test():
     with ThreadPoolExecutor(max_workers=NUM_PARALLEL_REQUESTS) as executor:
         for i in range(NUM_PARALLEL_REQUESTS):
             current_batch = [
-                facematch_pb2.Query(id=str(uuid.uuid4()), vector=generate_random_vector())
+                facematch_pb2.Query(id=str(uuid.uuid4()), vector=generate_random_vector(), platform_id="ckks_test_platform")
                 for _ in range(VECTORS_PER_REQUEST)
             ]
             
             if i == 4:
                 print(f"[Main] Injecting probe vector into request #{i+1}...")
-                current_batch.append(facematch_pb2.Query(id=probe_id, vector=probe_vector))
+                current_batch.append(facematch_pb2.Query(id=probe_id, vector=probe_vector, platform_id="ckks_test_platform"))
 
             tasks.append(executor.submit(send_single_batch_request, current_batch))
 

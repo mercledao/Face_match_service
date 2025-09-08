@@ -40,7 +40,8 @@ def run_deterministic_test():
         query_list = [
             facematch_pb2.Query(
                 id=user_id, 
-                vector=the_vector
+                vector=the_vector,
+                platform_id="deterministic_platform"
             )
         ]
 

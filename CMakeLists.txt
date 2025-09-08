@@ -48,6 +48,10 @@ find_package(mongocxx REQUIRED)
 find_package(bsoncxx REQUIRED)
 message(STATUS "Found MongoDB C++ driver")
 
+# ---- 6. libcurl for HTTP requests ----
+find_package(CURL REQUIRED)
+message(STATUS "Found CURL: ${CURL_LIBRARIES}")
+
 # =================== PROTOBUF CODE GENERATION ===================
 find_package(Protobuf REQUIRED)
 
@@ -105,6 +109,7 @@ target_link_libraries(final_server PRIVATE
     nlohmann_json::nlohmann_json
     mongo::mongocxx_shared
     mongo::bsoncxx_shared
+    ${CURL_LIBRARIES}
 )
 
 # ---- Service 4: Result Decryption Server ----

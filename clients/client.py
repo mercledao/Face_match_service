@@ -8,7 +8,7 @@ import facematch_pb2
 import facematch_pb2_grpc
 
 # --- Configuration ---
-SERVER_ADDRESS = 'localhost:50051'
+SERVER_ADDRESS = 'localhost:50052'
 VECTOR_DIM = 512
 
 def run_full_workflow_test():
@@ -29,7 +29,8 @@ def run_full_workflow_test():
         
         query = facematch_pb2.Query(
             id=user_id,  # Use user_id as the query ID
-            vector=[random.uniform(0.0, 1.0) for _ in range(VECTOR_DIM)]
+            vector=[random.uniform(0.0, 1.0) for _ in range(VECTOR_DIM)],
+            platform_id="test_platform"
         )
         search_request = facematch_pb2.BatchRequest(queries=[query])
         
@@ -98,7 +99,8 @@ def run_multiple_users_test():
             
             query = facematch_pb2.Query(
                 id=user_id,
-                vector=[random.uniform(0.0, 1.0) for _ in range(VECTOR_DIM)]
+                vector=[random.uniform(0.0, 1.0) for _ in range(VECTOR_DIM)],
+                platform_id="test_platform_2"
             )
             search_request = facematch_pb2.BatchRequest(queries=[query])
             

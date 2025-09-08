@@ -17,6 +17,7 @@
 #include <sstream>
 #include <random>
 #include <typeinfo>
+#include <curl/curl.h>
 
 #include "nlohmann/json.hpp"
 using json = nlohmann::json;
@@ -32,6 +33,89 @@ const std::filesystem::path PROCESSING_FILE = "processing_log.json";
 const double VERIFICATION_THRESHOLD = 0.90;  // Cosine similarity threshold - BELOW this = verified, ABOVE this = failed
 const std::string MONGODB_URI = "mongodb+srv://aditya311001rj:face@cluster0.kdavbnj.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0";
 const std::string MONGODB_DB = "face_liveness";
+const std::string VERIFICATION_API_URL = "http://localhost:3001/api/daily-scan/verify";
+const std::string API_KEY = "dailyscan";
+// ================================================================
+
+// =================== HTTP CLIENT UTILITIES ===================
+struct HTTPResponse {
+    std::string data;
+};
+
+static size_t WriteCallback(void *contents, size_t size, size_t nmemb, HTTPResponse *response) {
+    size_t realsize = size * nmemb;
+    response->data.append((char*)contents, realsize);
+    return realsize;
+}
+
+class HTTPClient {
+private:
+    CURL* curl_;
+    struct curl_slist* headers_;
+    
+public:
+    HTTPClient() : curl_(nullptr), headers_(nullptr) {
+        curl_ = curl_easy_init();
+        if (curl_) {
+            // Set up headers
+            headers_ = curl_slist_append(headers_, "Content-Type: application/json");
+            std::string api_key_header = "X-API-Key: " + API_KEY;
+            headers_ = curl_slist_append(headers_, api_key_header.c_str());
+            
+            curl_easy_setopt(curl_, CURLOPT_HTTPHEADER, headers_);
+            curl_easy_setopt(curl_, CURLOPT_WRITEFUNCTION, WriteCallback);
+            curl_easy_setopt(curl_, CURLOPT_TIMEOUT, 10L);
+        }
+    }
+    
+    ~HTTPClient() {
+        if (headers_) {
+            curl_slist_free_all(headers_);
+        }
+        if (curl_) {
+            curl_easy_cleanup(curl_);
+        }
+    }
+    
+    bool sendVerificationResult(const std::string& daily_scan_id, bool verification_result) {
+        if (!curl_) {
+            std::cerr << "[HTTP] CURL not initialized" << std::endl;
+            return false;
+        }
+        
+        try {
+            json payload;
+            payload["daily_scan_id"] = daily_scan_id;
+            payload["verification_result"] = verification_result;
+            
+            std::string json_data = payload.dump();
+            
+            HTTPResponse response;
+            curl_easy_setopt(curl_, CURLOPT_URL, VERIFICATION_API_URL.c_str());
+            curl_easy_setopt(curl_, CURLOPT_POSTFIELDS, json_data.c_str());
+            curl_easy_setopt(curl_, CURLOPT_WRITEDATA, &response);
+            
+            CURLcode res = curl_easy_perform(curl_);
+            
+            if (res != CURLE_OK) {
+                std::cerr << "[HTTP] CURL error: " << curl_easy_strerror(res) << std::endl;
+                return false;
+            }
+            
+            long response_code;
+            curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &response_code);
+            
+            std::cout << "[HTTP] Verification API response: " << response_code 
+                      << ", Body: " << response.data << std::endl;
+                      
+            return response_code >= 200 && response_code < 300;
+            
+        } catch (const std::exception& e) {
+            std::cerr << "[HTTP] Exception in sendVerificationResult: " << e.what() << std::endl;
+            return false;
+        }
+    }
+};
 // ================================================================
 
 // =================== UTILITY FUNCTIONS ===================
@@ -62,6 +146,15 @@ std::string validate_request(const facematch::BatchRequest* request) {
         
         if (query.id().length() > 100) {
             return "Query ID too long (max 100 characters)";
+        }
+        
+        // Validate platform ID
+        if (query.platform_id().empty()) {
+            return "Platform ID cannot be empty";
+        }
+        
+        if (query.platform_id().length() > 100) {
+            return "Platform ID too long (max 100 characters)";
         }
         
         // Validate vector dimensions
@@ -108,8 +201,12 @@ class Processor {
 public:
     Processor(std::mutex& requests_mutex) 
         : requests_queue_mutex_(requests_mutex), 
-          mongo_ops_(MONGODB_URI, MONGODB_DB) {
+          mongo_ops_(MONGODB_URI, MONGODB_DB),
+          http_client_() {
         std::cout << "[Processor] Initializing..." << std::endl;
+        
+        // Initialize CURL globally
+        curl_global_init(CURL_GLOBAL_DEFAULT);
         
         if (!std::filesystem::exists(KEYS_PATH)) { throw std::runtime_error("Keys not found."); }
         context_ = make_context();
@@ -130,6 +227,10 @@ public:
         uint64_t db_count = store_->getCount();
         std::cout << "[Processor] Database contains " << db_count << " existing vectors" << std::endl;
         std::cout << "[Processor] Initialization complete." << std::endl;
+    }
+    
+    ~Processor() {
+        curl_global_cleanup();
     }
 
     void start() {
@@ -248,6 +349,10 @@ private:
                 if (!query_json.contains("vector") || !query_json["vector"].is_array()) {
                     throw std::runtime_error("Invalid query: missing or invalid vector");
                 }
+                
+                if (!query_json.contains("platform_id") || query_json.at("platform_id").get<std::string>().empty()) {
+                    throw std::runtime_error("Invalid query: missing or empty platform_id");
+                }
 
                 std::vector<double> q_vec;
                 const auto& vec_json = query_json.at("vector");
@@ -292,7 +397,30 @@ private:
                     troy::Ciphertext sum_ct = sum_slots_pow2(*evaluator_, gk_, prod);
                     troy::Plaintext score_pt = decryptor_->decrypt_new(sum_ct);
                     auto decoded_vector = encoder_->decode_complex64_simd_new(score_pt);
-                    final_results[query_id]["max_cosine_similarity"] = decoded_vector[0].real();
+                    double login_similarity = decoded_vector[0].real();
+                    final_results[query_id]["max_cosine_similarity"] = login_similarity;
+                    
+                    // LOGIN VERIFICATION LOGIC: For returning users (fast path)
+                    // Login succeeds when similarity > threshold (opposite of signup)
+                    bool login_verified = login_similarity > VERIFICATION_THRESHOLD;
+                    
+                    std::cout << "[LOGIN] User: " << query_id 
+                              << ", Similarity: " << login_similarity 
+                              << ", Threshold: " << VERIFICATION_THRESHOLD
+                              << ", Login " << (login_verified ? "SUCCESS" : "FAILED") 
+                              << " (> threshold = success)" << std::endl;
+                    
+                    // Call verification API for login result
+                    try {
+                        bool api_success = http_client_.sendVerificationResult(query_id, login_verified);
+                        if (api_success) {
+                            std::cout << "[LOGIN] Successfully sent verification result to API for user: " << query_id << std::endl;
+                        } else {
+                            std::cout << "[LOGIN] Failed to send verification result to API for user: " << query_id << std::endl;
+                        }
+                    } catch (const std::exception& e) {
+                        std::cerr << "[LOGIN] Exception calling verification API for user " << query_id << ": " << e.what() << std::endl;
+                    }
                     
                     std::cout << "[DEBUG] Computed similarity for existing user: " << query_id << std::endl;
                 } else {
@@ -427,6 +555,7 @@ private:
     std::thread processor_thread_;
     std::mutex& requests_queue_mutex_;
     MongoDBOperations mongo_ops_;
+    HTTPClient http_client_;
 };
 
 // =================== GRPC SERVICE IMPLEMENTATION ===================
@@ -480,7 +609,8 @@ private:
             for (const auto& query : request->queries()) {
                 new_job_json["queries"].push_back({
                     {"id", query.id()},
-                    {"vector", std::vector<float>(query.vector().begin(), query.vector().end())}
+                    {"vector", std::vector<float>(query.vector().begin(), query.vector().end())},
+                    {"platform_id", query.platform_id()}
                 });
             }
             requests.push_back(new_job_json);
